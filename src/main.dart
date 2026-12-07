@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 const storage = FlutterSecureStorage();
 
@@ -13,6 +14,77 @@ Map<String, String> ghHeaders(String token) => {
       'Accept': 'application/vnd.github+json',
       'Content-Type': 'application/json',
     };
+
+Future<void> openUrl(String url) async {
+  await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+}
+
+// ---------- Workflow template ----------
+const androidWorkflow = r'''name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build
+        working-directory: __DIR__
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: APK khuje ber kora
+        id: apk
+        run: echo "path=$(find . -name '*.apk' -path '*outputs*' | head -n 1)" >> $GITHUB_OUTPUT
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: ${{ steps.apk.outputs.path }}
+''';
+
+const flutterWorkflow = r'''name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Android folder na thakle toiri
+        working-directory: __DIR__
+        run: |
+          if [ ! -d android ]; then flutter create --platforms=android .; fi
+      - name: Build
+        working-directory: __DIR__
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: APK khuje ber kora
+        id: apk
+        run: echo "path=$(find . -name '*.apk' -path '*outputs*' | head -n 1)" >> $GITHUB_OUTPUT
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: ${{ steps.apk.outputs.path }}
+''';
 
 void main() => runApp(const MyApp());
 
@@ -111,8 +183,8 @@ class _LoginPageState extends State<LoginPage> {
                   const SizedBox(height: 24),
                   const Text(
                     'Token nai? Browser-e github.com/settings/tokens e giye '
-                    '"Generate new token (classic)" chap dao, "repo" tick dao, '
-                    'token copy kore ekhane paste koro.',
+                    '"Generate new token (classic)" chap dao. "repo" ar '
+                    '"workflow" duitai tick dao. Token copy kore ekhane paste koro.',
                     style: TextStyle(color: Colors.grey),
                   ),
                 ],
@@ -317,14 +389,19 @@ class _UploadPageState extends State<UploadPage> {
       }
       final dir = await FilePicker.platform.getDirectoryPath();
       if (dir == null) return;
-      final base = dir.split('/').where((e) => e.isNotEmpty).last;
       final list = <Item>[];
       await for (final e
           in Directory(dir).list(recursive: true, followLinks: false)) {
         if (e is File) {
-          final rel = e.path.substring(dir.length).replaceAll(RegExp(r'^/+'), '');
-          if (rel.startsWith('.git/') || rel.contains('/.git/')) continue;
-          list.add(Item('$base/$rel', e.path));
+          final rel =
+              e.path.substring(dir.length).replaceAll(RegExp(r'^/+'), '');
+          final segs = rel.split('/');
+          // build output / cache folder gulo skip
+          if (segs.any((s) =>
+              s == '.git' || s == '.gradle' || s == '.idea' || s == 'build')) {
+            continue;
+          }
+          list.add(Item(rel, e.path));
         }
       }
       setState(() {
@@ -486,12 +563,274 @@ class _UploadPageState extends State<UploadPage> {
               const SizedBox(height: 10),
               LinearProgressIndicator(value: progress),
             ],
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              onPressed: uploading
+                  ? null
+                  : () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => BuildPage(
+                                token: widget.token,
+                                fullName: widget.fullName,
+                                branch: widget.branch,
+                              ))),
+              icon: const Icon(Icons.build),
+              label: const Text('APK Build (upload-er por)'),
+            ),
             const SizedBox(height: 10),
             Expanded(
               child: ListView(
                 children: log.map((l) => Text(l)).toList(),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------- 4. APK Build ----------
+class BuildPage extends StatefulWidget {
+  final String token;
+  final String fullName;
+  final String branch;
+  const BuildPage(
+      {super.key,
+      required this.token,
+      required this.fullName,
+      required this.branch});
+  @override
+  State<BuildPage> createState() => _BuildPageState();
+}
+
+class _BuildPageState extends State<BuildPage> {
+  final List<String> log = [];
+  bool busy = false;
+  String? runStatus;
+  String? runUrl;
+
+  static const wfFile = 'apk-build.yml';
+
+  String get api => 'https://api.github.com/repos/${widget.fullName}';
+  Map<String, String> get h => ghHeaders(widget.token);
+
+  void add(String s) => setState(() => log.add(s));
+
+  String _msg(http.Response r) {
+    try {
+      return jsonDecode(r.body)['message'].toString();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // Project-er type dekhe workflow file toiri
+  Future<void> _setup() async {
+    setState(() {
+      busy = true;
+      log.clear();
+    });
+    try {
+      final t = await http.get(
+          Uri.parse('$api/git/trees/${widget.branch}?recursive=1'),
+          headers: h);
+      if (t.statusCode != 200) {
+        add('❌ Repo-r file list pawa jayni (${t.statusCode})');
+        return;
+      }
+      final paths = (jsonDecode(t.body)['tree'] as List)
+          .where((e) => e['type'] == 'blob')
+          .map((e) => e['path'] as String)
+          .toList();
+
+      String? flutterDir;
+      String? androidDir;
+      for (final p in paths) {
+        if (p == 'pubspec.yaml' || p.endsWith('/pubspec.yaml')) {
+          final d = p == 'pubspec.yaml'
+              ? '.'
+              : p.substring(0, p.length - '/pubspec.yaml'.length);
+          if (flutterDir == null || d.length < flutterDir.length) {
+            flutterDir = d;
+          }
+        }
+        if (p == 'gradlew' || p.endsWith('/gradlew')) {
+          final d = p == 'gradlew'
+              ? '.'
+              : p.substring(0, p.length - '/gradlew'.length);
+          if (androidDir == null || d.length < androidDir.length) {
+            androidDir = d;
+          }
+        }
+      }
+
+      String yaml;
+      String type;
+      if (flutterDir != null) {
+        type = 'Flutter';
+        yaml = flutterWorkflow.replaceAll('__DIR__', flutterDir);
+      } else if (androidDir != null) {
+        type = 'Android (Gradle)';
+        yaml = androidWorkflow.replaceAll('__DIR__', androidDir);
+      } else {
+        add('❌ Android project pawa jayni. Repo-te "gradlew" file thakte hobe '
+            '(Android Studio project-er root folder upload koro).');
+        return;
+      }
+      add('Project type: $type');
+
+      final url = Uri.parse('$api/contents/.github/workflows/$wfFile');
+      String? sha;
+      final g = await http.get(
+          url.replace(queryParameters: {'ref': widget.branch}),
+          headers: h);
+      if (g.statusCode == 200) sha = jsonDecode(g.body)['sha'];
+
+      final r = await http.put(url,
+          headers: h,
+          body: jsonEncode({
+            'message': 'Add APK build workflow',
+            'content': base64Encode(utf8.encode(yaml)),
+            'branch': widget.branch,
+            if (sha != null) 'sha': sha,
+          }));
+      if (r.statusCode == 200 || r.statusCode == 201) {
+        add('✅ Build setup hoyeche. Ekhon "Build chalu koro" chap dao.');
+      } else {
+        add('❌ Setup hoyni (${r.statusCode}). ${_msg(r)}');
+        add('Token-e "workflow" permission ache to? Na thakle GitHub-e '
+            'token edit kore "workflow" tick dao.');
+      }
+    } catch (e) {
+      add('❌ Error: $e');
+    } finally {
+      setState(() => busy = false);
+    }
+  }
+
+  Future<void> _build() async {
+    setState(() {
+      busy = true;
+      log.clear();
+    });
+    try {
+      final r = await http.post(
+          Uri.parse('$api/actions/workflows/$wfFile/dispatches'),
+          headers: h,
+          body: jsonEncode({'ref': widget.branch}));
+      if (r.statusCode == 204) {
+        add('✅ Build shuru hoyeche. 5-10 minute por "Status dekho" chap dao.');
+      } else {
+        add('❌ Build shuru hoyni (${r.statusCode}). ${_msg(r)}');
+        add('Age "Build setup" korecho to? Setup-er por 10-20 second '
+            'wait kore abar chesta koro.');
+      }
+    } catch (e) {
+      add('❌ Error: $e');
+    } finally {
+      setState(() => busy = false);
+    }
+  }
+
+  Future<void> _status() async {
+    setState(() => busy = true);
+    try {
+      final r = await http.get(
+          Uri.parse('$api/actions/workflows/$wfFile/runs?per_page=1'),
+          headers: h);
+      if (r.statusCode != 200) {
+        setState(() {
+          runStatus = 'Kono build ekhono hoyni (ba setup kora hoyni)';
+          runUrl = null;
+        });
+        return;
+      }
+      final runs = jsonDecode(r.body)['workflow_runs'] as List;
+      if (runs.isEmpty) {
+        setState(() {
+          runStatus = 'Kono build ekhono hoyni';
+          runUrl = null;
+        });
+        return;
+      }
+      final run = runs.first;
+      final st = run['status'];
+      final c = run['conclusion'];
+      String text;
+      if (st == 'completed' && c == 'success') {
+        text = '✅ Build sesh! APK ready. Niche "APK download" chap dao.';
+      } else if (st == 'completed') {
+        text = '❌ Build fail hoyeche ($c). "Log dekho" chap diye error dekho.';
+      } else {
+        text = '⏳ Build cholche ($st)... kichukhon por abar dekho.';
+      }
+      setState(() {
+        runStatus = text;
+        runUrl = run['html_url'];
+      });
+    } catch (e) {
+      setState(() => runStatus = '❌ Error: $e');
+    } finally {
+      setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('APK Build')),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: ListView(
+          children: [
+            Text(widget.fullName,
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: busy ? null : _setup,
+              icon: const Icon(Icons.settings),
+              label: const Text('1. Build setup (ekbar korlei hobe)'),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: busy ? null : _build,
+              icon: const Icon(Icons.play_arrow),
+              label: const Text('2. Build chalu koro'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: busy ? null : _status,
+              icon: const Icon(Icons.refresh),
+              label: const Text('3. Status dekho'),
+            ),
+            if (busy) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(),
+            ],
+            const SizedBox(height: 12),
+            if (runStatus != null) Text(runStatus!),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () =>
+                  openUrl('https://github.com/${widget.fullName}/releases'),
+              icon: const Icon(Icons.download),
+              label: const Text('APK download (Releases page)'),
+            ),
+            if (runUrl != null) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () => openUrl(runUrl!),
+                icon: const Icon(Icons.article),
+                label: const Text('Log dekho'),
+              ),
+            ],
+            const SizedBox(height: 12),
+            ...log.map((l) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(l),
+                )),
           ],
         ),
       ),
