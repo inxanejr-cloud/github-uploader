@@ -21,8 +21,8 @@ jobs:
         run: |
           cp src/main.dart lib/main.dart
           cp src/pubspec.yaml pubspec.yaml
-      - name: Internet permission add
-        run: sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+      - name: Permission add
+        run: sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n    <application#' android/app/src/main/AndroidManifest.xml
       - name: App-er compileSdk thik kora
         run: |
           sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 36/' android/app/build.gradle.kts || true
