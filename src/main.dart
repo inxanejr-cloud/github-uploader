@@ -4,12 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
+import 'package:permission_handler/permission_handler.dart';
 
 const storage = FlutterSecureStorage();
 
 Map<String, String> ghHeaders(String token) => {
       'Authorization': 'Bearer $token',
       'Accept': 'application/vnd.github+json',
+      'Content-Type': 'application/json',
     };
 
 void main() => runApp(const MyApp());
@@ -24,7 +26,7 @@ class MyApp extends StatelessWidget {
       );
 }
 
-// ---------- 1. Login screen ----------
+// ---------- 1. Login ----------
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
   @override
@@ -106,6 +108,13 @@ class _LoginPageState extends State<LoginPage> {
                     onPressed: () => _login(ctrl.text.trim()),
                     child: const Text('Login'),
                   ),
+                  const SizedBox(height: 24),
+                  const Text(
+                    'Token nai? Browser-e github.com/settings/tokens e giye '
+                    '"Generate new token (classic)" chap dao, "repo" tick dao, '
+                    'token copy kore ekhane paste koro.',
+                    style: TextStyle(color: Colors.grey),
+                  ),
                 ],
               ),
       ),
@@ -113,7 +122,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 }
 
-// ---------- 2. Repo list screen ----------
+// ---------- 2. Repo list ----------
 class ReposPage extends StatefulWidget {
   final String token;
   final String user;
@@ -158,6 +167,56 @@ class _ReposPageState extends State<ReposPage> {
     }
   }
 
+  Future<void> _newRepo() async {
+    final nameCtrl = TextEditingController();
+    bool priv = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: const Text('Notun repo'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(labelText: 'Repo-r naam'),
+              ),
+              SwitchListTile(
+                title: const Text('Private'),
+                value: priv,
+                onChanged: (v) => setD(() => priv = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Create')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    final name = nameCtrl.text.trim();
+    if (name.isEmpty) return;
+    final r = await http.post(Uri.parse('https://api.github.com/user/repos'),
+        headers: ghHeaders(widget.token),
+        body: jsonEncode({'name': name, 'private': priv, 'auto_init': true}));
+    if (!mounted) return;
+    if (r.statusCode == 201) {
+      setState(() => loading = true);
+      await _load();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              'Repo toiri hoyni (${r.statusCode}). Ei naam ager theke thakte pare.')));
+    }
+  }
+
   Future<void> _logout() async {
     await storage.delete(key: 'token');
     if (!mounted) return;
@@ -173,6 +232,11 @@ class _ReposPageState extends State<ReposPage> {
         actions: [
           IconButton(onPressed: _logout, icon: const Icon(Icons.logout))
         ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _newRepo,
+        icon: const Icon(Icons.add),
+        label: const Text('Notun repo'),
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
@@ -202,7 +266,13 @@ class _ReposPageState extends State<ReposPage> {
   }
 }
 
-// ---------- 3. Upload screen ----------
+// ---------- 3. Upload ----------
+class Item {
+  final String repoPath;
+  final String localPath;
+  Item(this.repoPath, this.localPath);
+}
+
 class UploadPage extends StatefulWidget {
   final String token;
   final String fullName;
@@ -217,54 +287,150 @@ class UploadPage extends StatefulWidget {
 }
 
 class _UploadPageState extends State<UploadPage> {
-  List<PlatformFile> files = [];
+  List<Item> items = [];
   final folderCtrl = TextEditingController();
   final msgCtrl = TextEditingController();
   final List<String> log = [];
   bool uploading = false;
+  double progress = 0;
 
-  Future<void> _pick() async {
+  Future<void> _pickFiles() async {
     final res = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (res != null) setState(() => files = res.files);
+    if (res != null) {
+      setState(() => items = res.files
+          .where((f) => f.path != null)
+          .map((f) => Item(f.name, f.path!))
+          .toList());
+    }
+  }
+
+  Future<void> _pickFolder() async {
+    try {
+      var st = await Permission.manageExternalStorage.status;
+      if (!st.isGranted) {
+        st = await Permission.manageExternalStorage.request();
+        if (!st.isGranted) {
+          setState(() => log.add(
+              '❌ "All files access" permission dao, tarpor abar folder select koro'));
+          return;
+        }
+      }
+      final dir = await FilePicker.platform.getDirectoryPath();
+      if (dir == null) return;
+      final base = dir.split('/').where((e) => e.isNotEmpty).last;
+      final list = <Item>[];
+      await for (final e
+          in Directory(dir).list(recursive: true, followLinks: false)) {
+        if (e is File) {
+          final rel = e.path.substring(dir.length).replaceAll(RegExp(r'^/+'), '');
+          if (rel.startsWith('.git/') || rel.contains('/.git/')) continue;
+          list.add(Item('$base/$rel', e.path));
+        }
+      }
+      setState(() {
+        items = list;
+        log.clear();
+      });
+    } catch (e) {
+      setState(() => log.add('❌ Folder porte somossa: $e'));
+    }
   }
 
   Future<void> _upload() async {
     setState(() {
       uploading = true;
+      progress = 0;
       log.clear();
     });
-    final folder = folderCtrl.text.trim().replaceAll(RegExp(r'^/+|/+$'), '');
-    for (final f in files) {
-      final path = folder.isEmpty ? f.name : '$folder/${f.name}';
-      final url = Uri.parse(
-          'https://api.github.com/repos/${widget.fullName}/contents/${Uri.encodeFull(path)}');
-      try {
-        // File ager theke thakle tar "sha" lagbe (update korar jonno)
-        String? sha;
-        final g = await http.get(
-            url.replace(queryParameters: {'ref': widget.branch}),
-            headers: ghHeaders(widget.token));
-        if (g.statusCode == 200) sha = jsonDecode(g.body)['sha'];
-
-        final bytes = await File(f.path!).readAsBytes();
-        final body = {
-          'message': msgCtrl.text.isEmpty ? 'Upload $path' : msgCtrl.text,
-          'content': base64Encode(bytes),
-          'branch': widget.branch,
-          if (sha != null) 'sha': sha,
-        };
-        final p = await http.put(url,
-            headers: ghHeaders(widget.token), body: jsonEncode(body));
-        if (p.statusCode == 200 || p.statusCode == 201) {
-          setState(() => log.add('✅ $path'));
-        } else {
-          setState(() => log.add('❌ $path (${p.statusCode})'));
+    final h = ghHeaders(widget.token);
+    final api = 'https://api.github.com/repos/${widget.fullName}';
+    final prefix = folderCtrl.text.trim().replaceAll(RegExp(r'^/+|/+$'), '');
+    final entries = <String, Map<String, String>>{};
+    try {
+      int done = 0;
+      for (final it in items) {
+        done++;
+        final path = prefix.isEmpty ? it.repoPath : '$prefix/${it.repoPath}';
+        final file = File(it.localPath);
+        final size = await file.length();
+        if (size > 50 * 1024 * 1024) {
+          setState(() => log.add('⚠️ Boro file (50MB+), skip: $path'));
+          continue;
         }
-      } catch (e) {
-        setState(() => log.add('❌ $path: $e'));
+        final bytes = await file.readAsBytes();
+        final r = await http.post(Uri.parse('$api/git/blobs'),
+            headers: h,
+            body: jsonEncode(
+                {'content': base64Encode(bytes), 'encoding': 'base64'}));
+        if (r.statusCode == 201) {
+          entries[path] = {
+            'path': path,
+            'mode': '100644',
+            'type': 'blob',
+            'sha': jsonDecode(r.body)['sha'],
+          };
+        } else {
+          setState(() => log.add('❌ $path (${r.statusCode})'));
+        }
+        setState(() => progress = done / items.length);
       }
+
+      if (entries.isEmpty) {
+        setState(() => log.add('Upload korar moto kono file nai'));
+        return;
+      }
+
+      final ref = await http.get(
+          Uri.parse('$api/git/ref/heads/${widget.branch}'),
+          headers: h);
+      if (ref.statusCode != 200) {
+        setState(() => log.add('❌ Branch pawa jayni (${ref.statusCode})'));
+        return;
+      }
+      final commitSha = jsonDecode(ref.body)['object']['sha'];
+      final commit =
+          await http.get(Uri.parse('$api/git/commits/$commitSha'), headers: h);
+      final treeSha = jsonDecode(commit.body)['tree']['sha'];
+
+      final tree = await http.post(Uri.parse('$api/git/trees'),
+          headers: h,
+          body: jsonEncode(
+              {'base_tree': treeSha, 'tree': entries.values.toList()}));
+      if (tree.statusCode != 201) {
+        setState(() => log.add('❌ Tree toiri hoyni (${tree.statusCode})'));
+        return;
+      }
+      final newTree = jsonDecode(tree.body)['sha'];
+
+      final msg =
+          msgCtrl.text.trim().isEmpty ? 'Upload from app' : msgCtrl.text.trim();
+      final nc = await http.post(Uri.parse('$api/git/commits'),
+          headers: h,
+          body: jsonEncode({
+            'message': msg,
+            'tree': newTree,
+            'parents': [commitSha]
+          }));
+      if (nc.statusCode != 201) {
+        setState(() => log.add('❌ Commit hoyni (${nc.statusCode})'));
+        return;
+      }
+      final newCommit = jsonDecode(nc.body)['sha'];
+
+      final up = await http.patch(
+          Uri.parse('$api/git/refs/heads/${widget.branch}'),
+          headers: h,
+          body: jsonEncode({'sha': newCommit}));
+      if (up.statusCode == 200) {
+        setState(() => log.add('✅ ${entries.length} ta file upload hoyeche'));
+      } else {
+        setState(() => log.add('❌ Branch update hoyni (${up.statusCode})'));
+      }
+    } catch (e) {
+      setState(() => log.add('❌ Error: $e'));
+    } finally {
+      setState(() => uploading = false);
     }
-    setState(() => uploading = false);
   }
 
   @override
@@ -289,16 +455,37 @@ class _UploadPageState extends State<UploadPage> {
                   border: OutlineInputBorder()),
             ),
             const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: uploading ? null : _pick,
-              icon: const Icon(Icons.attach_file),
-              label: Text('File select koro (${files.length} ta select)'),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: uploading ? null : _pickFiles,
+                    icon: const Icon(Icons.attach_file),
+                    label: const Text('File'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: uploading ? null : _pickFolder,
+                    icon: const Icon(Icons.folder),
+                    label: const Text('Folder'),
+                  ),
+                ),
+              ],
             ),
+            const SizedBox(height: 6),
+            Text('${items.length} ta file select kora ache'),
+            const SizedBox(height: 6),
             FilledButton.icon(
-              onPressed: (uploading || files.isEmpty) ? null : _upload,
+              onPressed: (uploading || items.isEmpty) ? null : _upload,
               icon: const Icon(Icons.cloud_upload),
               label: Text(uploading ? 'Upload hocche...' : 'Upload'),
             ),
+            if (uploading) ...[
+              const SizedBox(height: 10),
+              LinearProgressIndicator(value: progress),
+            ],
             const SizedBox(height: 10),
             Expanded(
               child: ListView(
